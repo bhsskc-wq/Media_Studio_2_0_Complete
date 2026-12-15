@@ -44,27 +44,35 @@ def app_data_dir() -> Path:
 
 
 def ffmpeg_path() -> str:
+    """Return a real FFmpeg executable path (PyInstaller one-file safe)."""
     bundled = Path(resource_path("ffmpeg.exe"))
-    if bundled.exists():
+    if bundled.is_file():
         return str(bundled)
     found = shutil.which("ffmpeg")
     if found:
         return found
     try:
         import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        candidate = Path(imageio_ffmpeg.get_ffmpeg_exe())
+        if candidate.is_file():
+            return str(candidate)
     except Exception:
-        return "ffmpeg"
+        pass
+    raise FileNotFoundError(
+        "FFmpeg executable nahi mila. Is build mein ffmpeg.exe bundle nahi hua."
+    )
 
 
 def configure_runtime() -> None:
-    deno = Path(resource_path("deno.exe"))
-    ffmpeg = Path(resource_path("ffmpeg.exe"))
-    if deno.exists():
-        os.environ["PATH"] = str(deno.parent) + os.pathsep + os.environ.get("PATH", "")
+    """Expose bundled helper executables from the PyInstaller extraction folder."""
+    root = Path(getattr(sys, "_MEIPASS", str(Path(__file__).resolve().parent)))
+    deno = root / "deno.exe"
+    ffmpeg = root / "ffmpeg.exe"
+    if deno.is_file():
+        os.environ["PATH"] = str(root) + os.pathsep + os.environ.get("PATH", "")
         os.environ["YT_DLP_JS_RUNTIMES"] = "deno"
-    if ffmpeg.exists():
-        os.environ["PATH"] = str(ffmpeg.parent) + os.pathsep + os.environ.get("PATH", "")
+    if ffmpeg.is_file():
+        os.environ["PATH"] = str(root) + os.pathsep + os.environ.get("PATH", "")
 
 
 class Database:
@@ -304,6 +312,12 @@ class TaskWorker(QThread):
             "progress_hooks": [self._download_hook(task["id"])],
             "postprocessor_hooks": [],
         }
+        deno = Path(resource_path("deno.exe"))
+        if deno.is_file():
+            opts["js_runtimes"] = {"deno": {"path": str(deno)}}
+        if p.get("use_browser_cookies"):
+            # Uses the user's existing local browser session; no cookie file is exported.
+            opts["cookiesfrombrowser"] = (p.get("cookie_browser", "chrome"),)
         if mode == "audio":
             opts["postprocessors"] = [{
                 "key": "FFmpegExtractAudio",
@@ -417,6 +431,12 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self.refresh_all()
         self.log("Media Studio 2.0 ready. Only one task runs at a time.")
+        try:
+            self.log(f"FFmpeg resolved: {ffmpeg_path()}")
+        except Exception as exc:
+            self.log(f"FFmpeg unavailable: {exc}")
+        deno = Path(resource_path("deno.exe"))
+        self.log(f"Deno bundled: {deno.is_file()}")
 
     def _build_ui(self):
         self.setStyleSheet("""
@@ -583,6 +603,9 @@ class MainWindow(QMainWindow):
         r1=QHBoxLayout(); r1.addWidget(self.settings_download); r1.addWidget(b1)
         r2=QHBoxLayout(); r2.addWidget(self.settings_convert); r2.addWidget(b2)
         form.addRow("Default download folder",r1); form.addRow("Default conversion folder",r2)
+        self.use_browser_cookies = QCheckBox("Use my browser's YouTube sign-in session (Chrome)")
+        self.use_browser_cookies.setChecked(self.db.setting("use_browser_cookies", "0") == "1")
+        form.addRow("YouTube authentication", self.use_browser_cookies)
         l.addWidget(info)
         note=QLabel("CPU-friendly operation: the application processes only one download or conversion task at a time. Video conversion uses FFmpeg CPU encoding.")
         note.setWordWrap(True); note.setStyleSheet("color:#aab5c7;padding:8px;")
@@ -662,7 +685,9 @@ class MainWindow(QMainWindow):
             payload={"url":d["url"],"folder":folder,"mode":self.mode.currentText().lower(),
                      "height":"best" if self.quality.currentIndex()==0 else self.quality.currentText().replace("p",""),
                      "video_format":self.vformat.currentText(),"audio_format":self.aformat.currentText().lower(),
-                     "bitrate":self.bitrate.currentText()}
+                     "bitrate":self.bitrate.currentText(),
+                     "use_browser_cookies":self.db.setting("use_browser_cookies", "0") == "1",
+                     "cookie_browser":"chrome"}
             self.db.add_task("download",d["title"],payload)
         self.refresh_all(); self.tabs.setCurrentIndex(1); self.start_worker()
 
@@ -760,6 +785,7 @@ class MainWindow(QMainWindow):
     def save_settings(self):
         self.db.set_setting("download_folder",self.settings_download.text().strip())
         self.db.set_setting("convert_folder",self.settings_convert.text().strip())
+        self.db.set_setting("use_browser_cookies", "1" if self.use_browser_cookies.isChecked() else "0")
         self.folder.setText(self.settings_download.text().strip())
         self.convert_folder.setText(self.settings_convert.text().strip())
         QMessageBox.information(self,"Settings","Settings saved.")
